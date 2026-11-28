@@ -22,3 +22,39 @@ Features:
   - Individual piece evaluations calculated from movements
   - Pieces further forward and in the center are valued more
   - Bonus for being close to the (starting positions of the) royal families
+
+## Building and testing
+
+```sh
+make            # build dist/tomatene (g++ -std=c++23)
+make test       # regression suite (perft goldens, apply/undo round trip)
+make bench      # deterministic movegen/perft/search benchmark
+make ci         # strict -Werror build + tests + benchmark
+```
+
+The same checks run in GitHub Actions for both g++ and clang++ on every push
+and pull request (`.github/workflows/ci.yml`).
+
+### Offline commands
+
+The engine reads ATSI v0 commands from stdin. Before `atsiinit`, these extra
+commands are available:
+
+| Command | Description |
+|---|---|
+| `perft <depth>` | Node counts up to depth 6 (divide-free) |
+| `perfttt <depth>` | Same, using the transposition table (corrupts it — testing only) |
+| `search <depth>` | Static search with node count and NPS |
+| `bestmove <depth>` | Iterative deepening from the current position |
+| `selftest` | Golden perft and apply/undo regression checks |
+| `bench` | Performance snapshot |
+| `pieces` / `values` | Piece table and derived material values |
+
+They are also available as flags: `./dist/tomatene --selftest`, `--bench`.
+
+### Perft golden values
+
+`perft(1) = 488`, `perft(2) = 237797` from the initial position. These are
+specific to **this engine's** piece definition set and rule interpretation;
+they are regression guards, not universal Taikyoku Shogi values. Other engines
+encode a different piece set and will legitimately report different counts.

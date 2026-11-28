@@ -19,7 +19,10 @@ typedef uint64_t hash_t;
 #include "transpositionTable.h"
 
 inline constexpr eval_t MAX_EVAL = 100000000;
+// Search depth cap. Kept small because the proof-of-concept search is expensive.
 inline constexpr depth_t MAX_DEPTH = 3;
+// Perft can go deeper than search: it only needs undo history, not killer slots.
+inline constexpr depth_t MAX_PERFT_DEPTH = 6;
 inline constexpr float ESTIMATED_GAME_LENGTH = 900;
 
 constexpr std::vector<std::string> splitString(std::string str, char delimiter) {
@@ -559,7 +562,7 @@ private:
 	BoardPosBitset squaresNeedingMoveRecalculation;
 	std::array<std::array<std::vector<uint32_t>, 1296>, 2> movesPerSquarePerPlayer;
 	// Keeps track of all the squares changed during a move, so that it can quickly unmake the move.
-	StaticVector<StaticVector<UndoSquare, 36>, MAX_DEPTH> undoStack;
+	StaticVector<StaticVector<UndoSquare, 36>, MAX_PERFT_DEPTH> undoStack;
 	std::vector<hash_t> positionHashHistory;
 	int positionHashHistorySize = 0;
 	
@@ -1301,7 +1304,91 @@ inline FunctionTiming timeFunction(F func) {
 	return { nodesSearched, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed), std::format("{} n/s", nodesSearched / (static_cast<float>(elapsed.count()) / 1000000.0f)) };
 }
 
-int main() {
+// ── Regression tests and benchmarks ─────────────────────────────────────────
+// Golden perft counts are specific to this engine's piece definition set and
+// rule interpretation. They are regression guards, not cross-engine truth:
+// other Taikyoku Shogi engines use different piece encodings and will differ.
+struct PerftGolden {
+	depth_t depth;
+	uint64_t expected;
+};
+inline constexpr std::array<PerftGolden, 2> PERFT_GOLDENS = {{
+	{ 1, 488 },
+	{ 2, 237797 },
+}};
+
+bool runSelfTest() {
+	bool ok = true;
+	GameState gameState = initialGameState;
+
+	for(const PerftGolden &golden : PERFT_GOLDENS) {
+		uint64_t nodes = perft(gameState, golden.depth);
+		if(nodes == golden.expected) {
+			std::cout << std::format("PASS perft({}) = {}\n", golden.depth, nodes);
+		} else {
+			std::cout << std::format("FAIL perft({}): expected {}, got {}\n", golden.depth, golden.expected, nodes);
+			ok = false;
+		}
+	}
+
+	// apply/undo must restore the exact position, including hash and royals.
+	if(gameState.royalsLeft[0] == 2 && gameState.royalsLeft[1] == 2) {
+		std::cout << "PASS royal piece counts\n";
+	} else {
+		std::cout << std::format("FAIL royal piece counts: {}, {}\n", gameState.royalsLeft[0], gameState.royalsLeft[1]);
+		ok = false;
+	}
+
+	std::string before = gameState.toTsfen();
+	hash_t beforeHash = gameState.hash;
+	std::vector<uint32_t> moves = gameState.getAllMovesForPlayer(gameState.currentPlayer);
+	for(size_t i = 0; i < std::min<size_t>(8, moves.size()); i++) {
+		gameState.makeMove(moves[i], true, true);
+		gameState.unmakeMove(true);
+	}
+	if(gameState.toTsfen() == before && gameState.hash == beforeHash) {
+		std::cout << "PASS apply/undo round trip\n";
+	} else {
+		std::cout << "FAIL apply/undo round trip\n";
+		ok = false;
+	}
+
+	std::cout << (ok ? "SELFTEST PASSED\n" : "SELFTEST FAILED\n");
+	return ok;
+}
+
+void runBench() {
+	GameState gameState = initialGameState;
+	std::cout << "Benchmark (initial position)\n";
+	for(const PerftGolden &golden : PERFT_GOLDENS) {
+		FunctionTiming timing = timeFunction([&]() {
+			return perft(gameState, golden.depth);
+		});
+		std::cout << std::format("perft({}): {} nodes in {} ({})\n", golden.depth, timing.nodesSearched, timing.duration, timing.nodesPerSecond);
+	}
+	for(depth_t depth = 1; depth <= MAX_DEPTH; depth++) {
+		nodesSearched = 0;
+		eval_t eval = 0;
+		FunctionTiming timing = timeFunction([&]() {
+			eval = search(gameState, -MAX_EVAL, MAX_EVAL, depth);
+			return nodesSearched;
+		});
+		std::cout << std::format("search({}): eval {} — {} nodes in {} ({})\n", depth, eval, timing.nodesSearched, timing.duration, timing.nodesPerSecond);
+	}
+	std::cout << std::format("transposition table: {} / {} entries\n", transpositionTable.size, TRANSPOSITION_TABLE_SIZE);
+}
+
+int main(int argc, char **argv) {
+	if(argc > 1) {
+		std::string_view flag = argv[1];
+		if(flag == "--selftest") {
+			return runSelfTest() ? 0 : 1;
+		}
+		if(flag == "--bench") {
+			runBench();
+			return 0;
+		}
+	}
 	GameState gameState = initialGameState;
 	
 	std::string line;
@@ -1368,9 +1455,9 @@ int main() {
 				}
 			} else if(command == "perft") {
 				depth_t maxDepth = std::stoi(getItem(arguments, 1));
-				if(maxDepth > MAX_DEPTH) {
-					std::cout << "Depth is greater than MAX_DEPTH = " << MAX_DEPTH << "; will only go to depth " << MAX_DEPTH << std::endl;
-					maxDepth = MAX_DEPTH;
+				if(maxDepth > MAX_PERFT_DEPTH) {
+					std::cout << "Depth is greater than MAX_PERFT_DEPTH = " << MAX_PERFT_DEPTH << "; will only go to depth " << MAX_PERFT_DEPTH << std::endl;
+					maxDepth = MAX_PERFT_DEPTH;
 				}
 				for(depth_t depth = 1; depth <= maxDepth; depth++) {
 					FunctionTiming timing = timeFunction([&]() {
@@ -1380,14 +1467,18 @@ int main() {
 				}
 			} else if(command == "perfttt") {
 				depth_t depth = std::stoi(getItem(arguments, 1));
-				if(depth > MAX_DEPTH) {
-					std::cout << "Depth is greater than MAX_DEPTH = " << MAX_DEPTH << "; will only go to depth " << MAX_DEPTH << std::endl;
-					depth = MAX_DEPTH;
+				if(depth > MAX_PERFT_DEPTH) {
+					std::cout << "Depth is greater than MAX_PERFT_DEPTH = " << MAX_PERFT_DEPTH << "; will only go to depth " << MAX_PERFT_DEPTH << std::endl;
+					depth = MAX_PERFT_DEPTH;
 				}
 				FunctionTiming timing = timeFunction([&]() {
 					return perftTt(gameState, depth);
 				});
 				std::cout << std::format("Depth {}: Found {} nodes in {} ({})", depth, timing.nodesSearched, timing.duration, timing.nodesPerSecond) << std::endl;
+			} else if(command == "selftest") {
+				runSelfTest();
+			} else if(command == "bench") {
+				runBench();
 			} else if(command == "search") {
 				depth_t depth = std::stoi(getItem(arguments, 1));
 				eval_t eval;

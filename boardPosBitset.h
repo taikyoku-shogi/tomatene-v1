@@ -43,8 +43,8 @@ public:
 	}
 	
 	constexpr BoardPosBitset& operator|=(const BoardPosBitset &other) noexcept {
-		uint64_t* thisWords = words.data();
-		const uint64_t* otherWords = other.words.data();
+		[[maybe_unused]] uint64_t* thisWords = words.data();
+		[[maybe_unused]] const uint64_t* otherWords = other.words.data();
 		#ifdef __AVX512F__
 			// Two AVX-512 registers + 1 AVX register + 1 regular register
 			for(int i = 0; i < 2; i++) {

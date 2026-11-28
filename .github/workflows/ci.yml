@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main, modernize]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with ${{ matrix.compiler }} (-Werror)
+        run: make STRICT=1 CXX=${{ matrix.compiler }}
+
+      - name: Regression tests
+        run: ./dist/tomatene --selftest
+
+      - name: Benchmark smoke
+        run: ./dist/tomatene --bench
