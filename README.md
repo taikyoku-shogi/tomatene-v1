@@ -11,11 +11,14 @@ It uses compiler macros and constexpr spam to implement the pieces whilst avoidi
 
 Features:
 - Alpha-beta minimax search
-- Iterative deepening
+- Iterative deepening with aspiration windows
 - Principal variation search
+- Quiescence search (captures and promotions, bounded width/depth)
 - Move ordering:
   - Transposition table
+  - Most Valuable Victim / Least Valuable Attacker for captures
   - Killer heuristic
+  - History heuristic
 - Incremental move generation with attack maps
 - Repetition draw detection
 - Material evaluation

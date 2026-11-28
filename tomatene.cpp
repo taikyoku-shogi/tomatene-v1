@@ -21,8 +21,8 @@ typedef uint64_t hash_t;
 inline constexpr eval_t MAX_EVAL = 100000000;
 // Search depth cap. Kept small because the proof-of-concept search is expensive.
 inline constexpr depth_t MAX_DEPTH = 3;
-// Perft can go deeper than search: it only needs undo history, not killer slots.
-inline constexpr depth_t MAX_PERFT_DEPTH = 6;
+// Undo history must cover perft depth AND search depth + quiescence depth.
+inline constexpr depth_t MAX_PERFT_DEPTH = 16;
 inline constexpr float ESTIMATED_GAME_LENGTH = 900;
 
 constexpr std::vector<std::string> splitString(std::string str, char delimiter) {
@@ -330,6 +330,13 @@ inline constexpr PieceIdsWrapper pieceIds;
 TranspositionTable transpositionTable;
 
 std::array<std::array<uint32_t, MAX_DEPTH + 1>, 2> killerMoves{};
+// History heuristic: success count per (from square, to square) pair.
+inline std::array<std::array<int32_t, 1296>, 1296> historyTable{};
+inline constexpr int32_t HISTORY_MAX = 1 << 20;
+inline constexpr depth_t MAX_QUIET_DEPTH = 2;
+// Taikyoku Shogi has a huge capture branching factor; only the best few are
+// examined per quiescence node to keep the tree bounded.
+inline constexpr size_t MAX_QUIET_MOVES = 8;
 
 bool atsiInitialised = false;
 uint8_t player = 0;
@@ -620,7 +627,7 @@ private:
 						// 	std::cout << std::format("Piece {} at ({}, {}) doesn't have move to remove, to ({}, {}). Previously was player {}'s {}, now is player {}'s {}", PieceTable[attackingPiece.getSpecies()].name, attackingPos.x, attackingPos.y, pos.x, pos.y, oldPiece.getOwner() + 1, PieceTable[oldPiece.getSpecies()].name, piece.getOwner() + 1, PieceTable[piece.getSpecies()].name) << std::endl;
 						// 	return;
 						// }
-						moves.erase(it);
+						if(it != moves.end()) moves.erase(it);
 					} else {
 						// Here it means that there wasn't a valid move to this location, but now that an enemy piece is here, it can now move to this location. Hence a move must be added.
 						// if(std::find(moves.begin(), moves.end(), move) != moves.end()) {
@@ -1120,6 +1127,87 @@ uint32_t parseMove(GameState &gameState, std::vector<std::string> arguments) {
 uint64_t totalNodesSearched = 0;
 uint32_t nodesSearched = 0;
 
+// A move is "tactical" if it captures something or promotes. Quiescence search
+// only considers these so the horizon effect is reduced without exploring the
+// full move tree at the leaf.
+bool isTacticalMove(const GameState &gameState, uint32_t move) {
+	if(doesMoveRangeCapture(move)) return true;
+	Vec2 src = getMoveSrcPos(move);
+	Vec2 dest = getMoveDestPos(move);
+	Piece victim = gameState.getSquare(dest);
+	if(victim && victim.getOwner() != gameState.currentPlayer) return true;
+	Piece moving = gameState.getSquare(src);
+	if(moving && moving.canPromote()) {
+		if(moving.isInPromotionZone(dest.y)) return true;
+		if(doesMoveHaveMiddleStep(move)) {
+			Vec2 middle = src + getMoveMiddleStep(move);
+			if(moving.isInPromotionZone(middle.y)) return true;
+		}
+	}
+	return false;
+}
+
+// Most Valuable Victim / Least Valuable Attacker for capture ordering.
+eval_t captureScore(const GameState &gameState, uint32_t move) {
+	if(doesMoveRangeCapture(move)) return 100000000;
+	Vec2 dest = getMoveDestPos(move);
+	Piece victim = gameState.getSquare(dest);
+	eval_t victimValue = victim? basePieceValues[victim.getSpecies()] : 0;
+	Piece attacker = gameState.getSquare(getMoveSrcPos(move));
+	eval_t attackerValue = attacker? basePieceValues[attacker.getSpecies()] : 0;
+	return victimValue * 16 - attackerValue;
+}
+
+void decayHistory() {
+	for(auto &row : historyTable) {
+		for(int32_t &value : row) value /= 2;
+	}
+}
+
+int32_t scoreMove(const GameState &gameState, uint32_t move, uint32_t ttMove, depth_t depth, bool hasTtMove) {
+	if(hasTtMove && move == ttMove) return 1000000000;
+	if(isTacticalMove(gameState, move)) return 100000000 + captureScore(gameState, move);
+	if(move == killerMoves[0][depth]) return 90000000;
+	if(move == killerMoves[1][depth]) return 80000000;
+	return historyTable[getMoveSrcPos(move).toIndex()][getMoveDestPos(move).toIndex()];
+}
+
+eval_t quiescence(GameState &gameState, eval_t alpha, eval_t beta, depth_t qdepth) {
+	nodesSearched++;
+	if(gameState.royalsLeft[gameState.currentPlayer] == 0) return -MAX_EVAL;
+	if(gameState.isDraw()) return 0;
+
+	eval_t standPat = gameState.eval();
+	if(standPat >= beta) return standPat;
+	if(standPat > alpha) alpha = standPat;
+	if(qdepth == 0) return standPat;
+
+	std::vector<uint32_t> moves = gameState.getAllMovesForPlayer(gameState.currentPlayer);
+	std::vector<uint32_t> tacticalMoves;
+	tacticalMoves.reserve(moves.size());
+	for(uint32_t move : moves) {
+		if(!isTacticalMove(gameState, move)) continue;
+		// Delta pruning: a capture that cannot possibly raise alpha is skipped.
+		eval_t gain = captureScore(gameState, move) / 16;
+		if(standPat + gain + 200 < alpha) continue;
+		tacticalMoves.push_back(move);
+	}
+	std::sort(tacticalMoves.begin(), tacticalMoves.end(), [&](uint32_t a, uint32_t b) {
+		return captureScore(gameState, a) > captureScore(gameState, b);
+	});
+	if(tacticalMoves.size() > MAX_QUIET_MOVES) tacticalMoves.resize(MAX_QUIET_MOVES);
+
+	bool regenerateMoves = qdepth > 1;
+	for(uint32_t move : tacticalMoves) {
+		gameState.makeMove(move, regenerateMoves, true);
+		eval_t score = -quiescence(gameState, -beta, -alpha, qdepth - 1);
+		gameState.unmakeMove(regenerateMoves);
+		if(score >= beta) return score;
+		if(score > alpha) alpha = score;
+	}
+	return alpha;
+}
+
 eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 	nodesSearched++;
 	// checking royal pieces only needs to be done for the current player - no point checking the player who just moved
@@ -1127,7 +1215,7 @@ eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 		return -MAX_EVAL;
 	}
 	if(depth == 0) {
-		return gameState.eval();
+		return quiescence(gameState, alpha, beta, MAX_QUIET_DEPTH);
 	}
 	if(gameState.isDraw()) {
 		return 0;
@@ -1145,18 +1233,9 @@ eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 	// std::cout << "log Found " << moves.size() << " moves" << std::endl;
 	bool hasTtMove = ttEntry;
 	uint32_t ttMove = hasTtMove? ttEntry->bestMove : 0;
-	for(size_t i = 0; i < moves.size(); i++) {
-		if(moves[i] == ttMove) {
-			moves[i] = moves[0];
-			moves[0] = ttMove;
-		} else if(moves[i] == killerMoves[0][depth]) {
-			moves[i] = moves[hasTtMove];
-			moves[hasTtMove] = killerMoves[0][depth];
-		} else if(moves[i] == killerMoves[1][depth]) {
-			moves[i] = moves[hasTtMove + 1];
-			moves[hasTtMove + 1] = killerMoves[1][depth];
-		}
-	}
+	std::sort(moves.begin(), moves.end(), [&](uint32_t a, uint32_t b) {
+		return scoreMove(gameState, a, ttMove, depth, hasTtMove) > scoreMove(gameState, b, ttMove, depth, hasTtMove);
+	});
 	
 	eval_t originalAlpha = alpha;
 	// Must have -1 at the end so even if all moves lead to loss (and hence the best is -MAX_EVAL), it will store a move rather than nothing at all.
@@ -1185,6 +1264,12 @@ eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 					if(bestMove != killerMoves[0][depth]) {
 						killerMoves[1][depth] = killerMoves[0][depth];
 						killerMoves[0][depth] = bestMove;
+					}
+					if(!isTacticalMove(gameState, bestMove)) {
+						int32_t bonus = depth * depth;
+						int32_t &historyScore = historyTable[getMoveSrcPos(bestMove).toIndex()][getMoveDestPos(bestMove).toIndex()];
+						if(historyScore > HISTORY_MAX - bonus) decayHistory();
+						historyScore += bonus;
 					}
 					break;
 				}
@@ -1252,11 +1337,24 @@ uint32_t findBestMove(GameState &gameState, depth_t maxDepth, float timeToMove =
 	auto startTime = clock::now();
 	auto stopTime = startTime + std::chrono::duration<float>(timeToMove);
 	
-	eval_t eval;
+	eval_t eval = 0;
+	eval_t previousEval = 0;
+	constexpr eval_t ASPIRATION_WINDOW = 500;
 	for(depth_t depth = 1; depth <= maxDepth; depth++) {
 		totalNodesSearched += nodesSearched;
 		nodesSearched = 0;
-		eval = search(gameState, -MAX_EVAL, MAX_EVAL, depth);
+		// Aspiration: search a narrow window around the previous iteration's
+		// score. A fail-low/high means the window was wrong, so redo it wide.
+		eval_t lower = -MAX_EVAL, upper = MAX_EVAL;
+		if(depth > 1 && std::abs(previousEval) < MAX_EVAL / 2) {
+			lower = previousEval - ASPIRATION_WINDOW;
+			upper = previousEval + ASPIRATION_WINDOW;
+		}
+		eval = search(gameState, lower, upper, depth);
+		if(eval <= lower || eval >= upper) {
+			eval = search(gameState, -MAX_EVAL, MAX_EVAL, depth);
+		}
+		previousEval = eval;
 		if(depth == maxDepth) {
 			std::cout << "log Score for us after depth " << std::to_string(depth) << " and " << nodesSearched << " nodes: " << eval << std::endl;
 		}
