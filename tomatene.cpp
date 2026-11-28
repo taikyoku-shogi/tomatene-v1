@@ -1,10 +1,12 @@
 #include <iostream>
+#include <fstream>
 #include <sstream>
 #include <chrono>
 #include <cmath>
 #include <atomic>
 #include <thread>
 #include <optional>
+#include <algorithm>
 
 #include <frozen/unordered_map.h>
 #include <frozen/string.h>
@@ -485,6 +487,87 @@ inline constexpr Vec2 movementDirToBoardDir(Vec2 movementDir, uint8_t pieceOwner
 	return pieceOwner? Vec2{ static_cast<int8_t>(-movementDir.x), movementDir.y } : Vec2{ movementDir.x, static_cast<int8_t>(-movementDir.y) };
 }
 
+// ── NNUE ────────────────────────────────────────────────────────────────────
+// A small quantized network: piece/zone features -> 32 ReLU neurons -> score.
+// The accumulator is updated incrementally whenever a square changes, so an
+// evaluation at a leaf is O(hidden) instead of O(pieces * hidden).
+inline constexpr int NNUE_ZONES = 16;      // 4x4 coarse board zones
+inline constexpr size_t NNUE_HIDDEN = 32;
+inline constexpr int NNUE_QUANT = 16;
+inline constexpr size_t NNUE_INPUTS = 302 * NNUE_ZONES;
+
+struct NnueNetwork {
+	std::array<int16_t, NNUE_INPUTS * NNUE_HIDDEN> w1{};
+	std::array<int16_t, NNUE_HIDDEN> w2{};
+	std::array<int16_t, NNUE_HIDDEN> bias{};
+	bool loaded = false;
+
+	bool load(std::string_view path) {
+		std::ifstream file(std::string(path), std::ios::binary);
+		if(!file) return false;
+		char magic[4];
+		file.read(magic, 4);
+		if(std::string_view(magic, 4) != "TNN1") return false;
+		uint32_t inputs = 0, hidden = 0;
+		file.read(reinterpret_cast<char*>(&inputs), sizeof(inputs));
+		file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden));
+		if(inputs != NNUE_INPUTS || hidden != NNUE_HIDDEN) return false;
+		file.read(reinterpret_cast<char*>(w1.data()), w1.size() * sizeof(int16_t));
+		file.read(reinterpret_cast<char*>(w2.data()), w2.size() * sizeof(int16_t));
+		file.read(reinterpret_cast<char*>(bias.data()), bias.size() * sizeof(int16_t));
+		if(!file) return false;
+		loaded = true;
+		return true;
+	}
+
+	bool save(std::string_view path) const {
+		std::ofstream file(std::string(path), std::ios::binary);
+		if(!file) return false;
+		file.write("TNN1", 4);
+		uint32_t inputs = NNUE_INPUTS, hidden = NNUE_HIDDEN;
+		file.write(reinterpret_cast<const char*>(&inputs), sizeof(inputs));
+		file.write(reinterpret_cast<const char*>(&hidden), sizeof(hidden));
+		file.write(reinterpret_cast<const char*>(w1.data()), w1.size() * sizeof(int16_t));
+		file.write(reinterpret_cast<const char*>(w2.data()), w2.size() * sizeof(int16_t));
+		file.write(reinterpret_cast<const char*>(bias.data()), bias.size() * sizeof(int16_t));
+		return static_cast<bool>(file);
+	}
+};
+
+NnueNetwork nnueNet;
+bool nnueEnabled = false;
+class GameState;
+void nnueReset(GameState &gameState);
+
+inline size_t nnueFeatureIndex(uint16_t species, Vec2 pos) {
+	size_t zone = static_cast<size_t>(pos.x / 9) + 4 * static_cast<size_t>(pos.y / 9);
+	return static_cast<size_t>(species) * NNUE_ZONES + zone;
+}
+inline size_t nnueMirrorFeatureIndex(uint16_t species, Vec2 pos) {
+	size_t zone = static_cast<size_t>(3 - pos.x / 9) + 4 * static_cast<size_t>(3 - pos.y / 9);
+	return static_cast<size_t>(species) * NNUE_ZONES + zone;
+}
+
+void nnueApplySquare(std::array<int32_t, NNUE_HIDDEN> acc[2], Vec2 pos, Piece oldPiece, Piece newPiece) {
+	if(!nnueEnabled) return;
+	auto apply = [&](Piece piece, int sign) {
+		if(!piece) return;
+		size_t whiteFeature = nnueFeatureIndex(piece.getSpecies(), pos);
+		size_t blackFeature = nnueMirrorFeatureIndex(piece.getSpecies(), pos);
+		bool blackPiece = piece.getOwner() != 0;
+		int whiteSign = blackPiece? -sign : sign;
+		int blackSign = blackPiece? sign : -sign;
+		for(size_t j = 0; j < NNUE_HIDDEN; j++) {
+			acc[0][j] += static_cast<int32_t>(nnueNet.w1[whiteFeature * NNUE_HIDDEN + j]) * whiteSign;
+			acc[1][j] += static_cast<int32_t>(nnueNet.w1[blackFeature * NNUE_HIDDEN + j]) * blackSign;
+		}
+	};
+	apply(oldPiece, -1);
+	apply(newPiece, 1);
+}
+
+eval_t nnueEvaluate(const GameState &gameState);
+
 // this file relies on Piece. I'm too lazy to add proper header files.
 #include "zobristHashes.h"
 #include "boardPosBitset.h"
@@ -665,6 +748,7 @@ private:
 				piece = Piece::create(promotedSpecies, 0, pieceOwner);
 			}
 		}
+		nnueApplySquare(nnueAcc, pos, oldPiece, piece);
 		board[pos.toIndex()] = piece;
 		absEval += evalPiece(piece, pos) * (pieceOwner? -1 : 1);
 		if(piece.isRoyal()) {
@@ -686,6 +770,7 @@ private:
 			if(oldPiece.isRoyal()) {
 				royalsLeft[oldPieceOwner]--;
 			}
+			nnueApplySquare(nnueAcc, pos, oldPiece, Piece{ 0 });
 			board[pos.toIndex()] = Piece{ 0 };
 			occupancyBitset.erase(pos);
 			playerOccupancyBitsets[oldPieceOwner].erase(pos);
@@ -697,6 +782,8 @@ private:
 		}
 	}
 public:
+	// Incremental NNUE accumulators, one per side's perspective.
+	std::array<int32_t, NNUE_HIDDEN> nnueAcc[2]{};
 	uint16_t moveCounter = 0;
 	uint8_t currentPlayer = 0;
 	std::array<int8_t, 2> royalsLeft{};
@@ -721,6 +808,7 @@ public:
 		return oss.str();
 	}
 	eval_t eval() const {
+		if(nnueEnabled) return nnueEvaluate(*this);
 		if(currentPlayer) {
 			return absEval * -1;
 		}
@@ -1095,10 +1183,35 @@ public:
 		gameState.moveCounter = moveCounter;
 		gameState.currentPlayer = moveCounter % 2;
 		gameState.generateMoves();
+		nnueReset(gameState);
 		
 		return gameState;
 	}
 };
+
+void nnueReset(GameState &gameState) {
+	for(auto &accumulator : gameState.nnueAcc) accumulator.fill(0);
+	if(!nnueEnabled) return;
+	for(int8_t y = 0; y < 36; y++) {
+		for(int8_t x = 0; x < 36; x++) {
+			Vec2 pos{ x, y };
+			Piece piece = gameState.getSquare(pos);
+			if(piece) nnueApplySquare(gameState.nnueAcc, pos, Piece{ 0 }, piece);
+		}
+	}
+}
+
+eval_t nnueEvaluate(const GameState &gameState) {
+	const auto &accumulator = gameState.nnueAcc[gameState.currentPlayer];
+	int64_t total = 0;
+	for(size_t j = 0; j < NNUE_HIDDEN; j++) {
+		int64_t value = accumulator[j] + nnueNet.bias[j];
+		// Leaky ReLU keeps dead neurons trainable (factor 1/4 in fixed point).
+		int64_t activated = value > 0? value : value / 4;
+		total += activated * nnueNet.w2[j];
+	}
+	return static_cast<eval_t>(total * 1000 / (NNUE_QUANT * NNUE_QUANT));
+}
 
 inline constexpr std::string_view INITIAL_TSFEN = {
 	#include "initialTsfen.inc"
@@ -1198,6 +1311,7 @@ bool handleUsiCommand(const std::string &line, GameState &gameState) {
 	}
 	if(command == "ucinewgame") {
 		gameState = initialGameState;
+		nnueReset(gameState);
 		transpositionTable.clear();
 		return true;
 	}
@@ -1206,6 +1320,7 @@ bool handleUsiCommand(const std::string &line, GameState &gameState) {
 		size_t moveIndex = args.size();
 		if(mode == "startpos") {
 			gameState = initialGameState;
+			nnueReset(gameState);
 			moveIndex = 2;
 		} else if(mode == "tsfen") {
 			std::string tsfen;
@@ -1251,6 +1366,23 @@ bool handleUsiCommand(const std::string &line, GameState &gameState) {
 	}
 	if(command == "quit") {
 		protocolQuit = true;
+		return true;
+	}
+	if(command == "nnue") {
+		std::string sub = getItem(args, 1);
+		if(sub == "eval") {
+			std::cout << "info score cp " << gameState.eval() << "\n";
+		} else if(sub == "on") {
+			nnueEnabled = nnueNet.loaded;
+			if(nnueEnabled) nnueReset(gameState);
+		} else if(sub == "off") {
+			nnueEnabled = false;
+		} else if(sub == "load") {
+			if(nnueNet.load(getItem(args, 2))) {
+				nnueEnabled = true;
+				nnueReset(gameState);
+			}
+		}
 		return true;
 	}
 	if(command == "d") {
@@ -1591,6 +1723,144 @@ bool runThreadTest() {
 	return ok;
 }
 
+struct NnueSample {
+	float target = 0;
+	std::vector<std::pair<size_t, int8_t>> features;
+};
+
+void nnueCollectFeatures(const GameState &gameState, size_t perspective, std::vector<std::pair<size_t, int8_t>> &out) {
+	out.clear();
+	for(int8_t y = 0; y < 36; y++) {
+		for(int8_t x = 0; x < 36; x++) {
+			Vec2 pos{ x, y };
+			Piece piece = gameState.getSquare(pos);
+			if(!piece) continue;
+			size_t feature = perspective == 0
+				? nnueFeatureIndex(piece.getSpecies(), pos)
+				: nnueMirrorFeatureIndex(piece.getSpecies(), pos);
+			bool blackPiece = piece.getOwner() != 0;
+			int8_t sign = perspective == 0 ? (blackPiece? -1 : 1) : (blackPiece? 1 : -1);
+			out.emplace_back(feature, sign);
+		}
+	}
+}
+
+// Self-play data: labels come from the classical evaluation, so the network
+// learns to imitate it at a fraction of the cost.
+void nnueGenerate(const std::string &path, unsigned games, unsigned plies, depth_t depth) {
+	std::ofstream file(path);
+	if(!file) {
+		std::cout << "log Cannot write " << path << "\n";
+		return;
+	}
+	bool wasEnabled = nnueEnabled;
+	nnueEnabled = false;
+	std::vector<std::pair<size_t, int8_t>> features;
+	size_t samples = 0;
+	for(unsigned game = 0; game < games; game++) {
+		GameState gameState = initialGameState;
+		for(unsigned ply = 0; ply < plies; ply++) {
+			if(gameState.royalsLeft[0] == 0 || gameState.royalsLeft[1] == 0) break;
+			eval_t target = gameState.currentPlayer? -gameState.absEval : gameState.absEval;
+			nnueCollectFeatures(gameState, gameState.currentPlayer, features);
+			file << target / 1000.0f;
+			for(const auto &[index, sign] : features) file << ' ' << index << ':' << static_cast<int>(sign);
+			file << '\n';
+			samples++;
+			uint32_t move = findBestMoveThreads(gameState, depth, std::numeric_limits<float>::infinity(), 1).bestMove;
+			if(move == 0) break;
+			gameState.makeMove(move);
+		}
+	}
+	nnueEnabled = wasEnabled;
+	std::cout << std::format("log Wrote {} NNUE samples to {}\n", samples, path);
+}
+
+void nnueTrain(const std::string &dataPath, const std::string &outPath, unsigned epochs) {
+	std::vector<NnueSample> samples;
+	std::ifstream file(dataPath);
+	std::string line;
+	while(std::getline(file, line)) {
+		std::istringstream stream(line);
+		NnueSample sample;
+		stream >> sample.target;
+		std::string token;
+		while(stream >> token) {
+			size_t colon = token.find(':');
+			if(colon == std::string::npos) continue;
+			size_t index = std::stoul(token.substr(0, colon));
+			int sign = std::stoi(token.substr(colon + 1));
+			if(index < NNUE_INPUTS && (sign == 1 || sign == -1)) sample.features.emplace_back(index, static_cast<int8_t>(sign));
+		}
+		if(!sample.features.empty()) samples.push_back(std::move(sample));
+	}
+	if(samples.empty()) {
+		std::cout << "log No NNUE samples found in " << dataPath << "\n";
+		return;
+	}
+
+	// Deterministic small initialisation (no external RNG dependency).
+	std::vector<float> w1(NNUE_INPUTS * NNUE_HIDDEN);
+	std::vector<float> w2(NNUE_HIDDEN);
+	std::vector<float> hiddenBias(NNUE_HIDDEN);
+	uint32_t seed = 0x9e3779b9;
+	auto nextFloat = [&]() {
+		seed = seed * 1664525u + 1013904223u;
+		return static_cast<float>(static_cast<int32_t>(seed >> 8) % 2000 - 1000) / 100000.0f;
+	};
+	for(float &weight : w1) weight = nextFloat();
+	for(float &weight : w2) weight = nextFloat();
+	for(float &value : hiddenBias) value = nextFloat();
+
+	std::array<float, NNUE_HIDDEN> pre{}, activated{};
+	const float inputLearningRate = 0.00002f;
+	const float outputLearningRate = 0.002f;
+	const float inputWeightLimit = 0.5f;
+	const float outputWeightLimit = 2.0f;
+	for(unsigned epoch = 0; epoch < epochs; epoch++) {
+		for(const NnueSample &sample : samples) {
+			for(size_t j = 0; j < NNUE_HIDDEN; j++) pre[j] = hiddenBias[j];
+			for(const auto &[index, sign] : sample.features) {
+				const float *row = &w1[index * NNUE_HIDDEN];
+				for(size_t j = 0; j < NNUE_HIDDEN; j++) pre[j] += row[j] * sign;
+			}
+			float output = 0;
+			for(size_t j = 0; j < NNUE_HIDDEN; j++) {
+				activated[j] = pre[j] > 0? pre[j] : pre[j] * 0.25f;
+				output += w2[j] * activated[j];
+			}
+			float error = output - sample.target;
+			for(size_t j = 0; j < NNUE_HIDDEN; j++) {
+				float hiddenGradient = error * (pre[j] > 0? 1.0f : 0.25f);
+				w2[j] = std::clamp(w2[j] - outputLearningRate * error * activated[j], -outputWeightLimit, outputWeightLimit);
+				hiddenBias[j] = std::clamp(hiddenBias[j] - outputLearningRate * hiddenGradient, -outputWeightLimit, outputWeightLimit);
+				for(const auto &[index, sign] : sample.features) {
+					float &weight = w1[index * NNUE_HIDDEN + j];
+					weight = std::clamp(weight - inputLearningRate * hiddenGradient * sign, -inputWeightLimit, inputWeightLimit);
+				}
+			}
+		}
+	}
+
+	NnueNetwork trained;
+	auto quantize = [](float value) {
+		float scaled = value * NNUE_QUANT;
+		scaled = std::clamp(scaled, -32768.0f, 32767.0f);
+		return static_cast<int16_t>(std::lround(scaled));
+	};
+	for(size_t i = 0; i < trained.w1.size(); i++) trained.w1[i] = quantize(w1[i]);
+	for(size_t i = 0; i < trained.w2.size(); i++) trained.w2[i] = quantize(w2[i]);
+	for(size_t i = 0; i < trained.bias.size(); i++) trained.bias[i] = quantize(hiddenBias[i]);
+	trained.loaded = true;
+	if(!trained.save(outPath)) {
+		std::cout << "log Cannot write " << outPath << "\n";
+		return;
+	}
+	nnueNet = trained;
+	nnueEnabled = true;
+	std::cout << std::format("log Trained NNUE on {} samples, {} epochs -> {}\n", samples.size(), epochs, outPath);
+}
+
 unsigned searchThreadCount = 1;
 
 void outputTtSize() {
@@ -1754,6 +2024,7 @@ int main(int argc, char **argv) {
 					gameState = GameState::fromTsfen(initialPos);
 					// std::cout << "parsed tsfen!" << std::endl;
 				}
+				nnueReset(gameState);
 				auto end = clock::now();
 				auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 				// std::cout << "Elapsed: " << elapsed.count() << " µs\n";
@@ -1772,7 +2043,98 @@ int main(int argc, char **argv) {
 				gameState.logTsfen();
 			}
 		} else {
-			if(command == "atsiinit") {
+			if(command == "nnue") {
+				std::string sub = getItem(arguments, 1);
+				if(sub == "load") {
+					std::string path = getItem(arguments, 2);
+					if(nnueNet.load(path)) {
+						nnueEnabled = true;
+						nnueReset(gameState);
+						std::cout << "log NNUE loaded from " << path << "\n";
+					} else {
+						std::cout << "log Failed to load NNUE: " << path << "\n";
+					}
+				} else if(sub == "verify") {
+					std::string path = getItem(arguments, 2);
+					NnueNetwork candidate;
+					if(candidate.load(path)) {
+						int64_t nonzero = 0;
+						for(int16_t w : candidate.w1) nonzero += (w != 0);
+						for(int16_t w : candidate.w2) nonzero += (w != 0);
+						int32_t maxAbs = 0;
+						for(int16_t w : candidate.w1) maxAbs = std::max(maxAbs, static_cast<int32_t>(std::abs(w)));
+						for(int16_t w : candidate.w2) maxAbs = std::max(maxAbs, static_cast<int32_t>(std::abs(w)));
+						std::cout << std::format("log NNUE OK: {} inputs x {} hidden, {} nonzero weights, max |w| = {}\n", NNUE_INPUTS, NNUE_HIDDEN, nonzero, maxAbs);
+					} else {
+						std::cout << "log NNUE invalid: " << path << "\n";
+					}
+				} else if(sub == "on") {
+					nnueEnabled = nnueNet.loaded;
+					if(nnueEnabled) nnueReset(gameState);
+				} else if(sub == "off") {
+					nnueEnabled = false;
+				} else if(sub == "gen") {
+					std::string path = getItem(arguments, 2);
+					std::string gamesArg = getItem(arguments, 3);
+					std::string pliesArg = getItem(arguments, 4);
+					std::string depthArg = getItem(arguments, 5);
+					unsigned games = gamesArg.empty()? 20 : std::max(1u, static_cast<unsigned>(std::stoi(gamesArg)));
+					unsigned plies = pliesArg.empty()? 40 : std::max(1u, static_cast<unsigned>(std::stoi(pliesArg)));
+					depth_t depth = depthArg.empty()? 1 : std::min(MAX_DEPTH, static_cast<depth_t>(std::stoi(depthArg)));
+					nnueGenerate(path, games, plies, depth);
+				} else if(sub == "train") {
+					std::string data = getItem(arguments, 2);
+					std::string out = getItem(arguments, 3);
+					std::string epochsArg = getItem(arguments, 4);
+					unsigned epochs = epochsArg.empty()? 3 : std::max(1u, static_cast<unsigned>(std::stoi(epochsArg)));
+					nnueTrain(data, out, epochs);
+					nnueReset(gameState);
+				} else if(sub == "check") {
+					if(!nnueNet.loaded) {
+						std::cout << "log Load a network first\n";
+					} else {
+						bool wasEnabled = nnueEnabled;
+						nnueEnabled = true;
+						GameState probe = initialGameState;
+						nnueReset(probe);
+						bool ok = true;
+						for(int step = 0; step < 12 && ok; step++) {
+							std::vector<uint32_t> moves = probe.getAllMovesForPlayer(probe.currentPlayer);
+							if(moves.empty()) break;
+							probe.makeMove(moves[moves.size() / 2], true, true);
+							std::array<int32_t, NNUE_HIDDEN> reference[2]{};
+							for(int8_t y = 0; y < 36; y++) {
+								for(int8_t x = 0; x < 36; x++) {
+									Vec2 pos{ x, y };
+									Piece piece = probe.getSquare(pos);
+									if(piece) nnueApplySquare(reference, pos, Piece{ 0 }, piece);
+								}
+							}
+							for(int perspective = 0; perspective < 2; perspective++) {
+								if(reference[perspective] != probe.nnueAcc[perspective]) ok = false;
+							}
+						}
+						nnueEnabled = wasEnabled;
+						std::cout << (ok? "log NNUE incremental check PASSED\n" : "log NNUE incremental check FAILED\n");
+					}
+				} else if(sub == "eval") {
+					int32_t minAcc = INT32_MAX, maxAcc = INT32_MIN;
+					for(int32_t value : gameState.nnueAcc[gameState.currentPlayer]) {
+						minAcc = std::min(minAcc, value);
+						maxAcc = std::max(maxAcc, value);
+					}
+					int32_t minAct = INT32_MAX, maxAct = INT32_MIN;
+					for(size_t j = 0; j < NNUE_HIDDEN; j++) {
+						int32_t raw = gameState.nnueAcc[gameState.currentPlayer][j] + nnueNet.bias[j];
+						int32_t activated = raw > 0? raw : raw / 4;
+						minAct = std::min(minAct, activated);
+						maxAct = std::max(maxAct, activated);
+					}
+					std::cout << std::format("NNUE eval: {} (enabled={}, acc [{}, {}], activated [{}, {}])\n", gameState.eval(), nnueEnabled, minAcc, maxAcc, minAct, maxAct);
+				} else {
+					std::cout << "nnue load|verify|on|off|gen|train|check|eval\n";
+				}
+			} else if(command == "atsiinit") {
 				std::string version = getItem(arguments, 1);
 				if(version == "v0") {
 					std::cout << "atsiok" << std::endl;

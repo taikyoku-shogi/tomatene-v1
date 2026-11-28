@@ -20,6 +20,7 @@ Features:
   - Killer heuristic
   - History heuristic
 - Lazy SMP: optional multi-threaded search with a shared transposition table
+- Optional NNUE evaluation with an incrementally updated quantized accumulator
 - Incremental move generation with attack maps
 - Repetition draw detection
 - Material evaluation
@@ -39,6 +40,22 @@ Protocol frontends are thin adapters over the same position and search core:
   `bestmove …`. Moves use compact Taikyoku positions (`19aa19x`).
 
 Both protocols share the same search, so improvements benefit either frontend.
+
+## NNUE pipeline
+
+The network maps coarse piece/zone features to 32 leaky-ReLU neurons and a
+single score. Weights are quantized to int16 and the two accumulators (one per
+side) are updated only when a square changes, so evaluation at a leaf is cheap.
+
+```sh
+make nnue-gen       # self-play samples from the classical eval -> data/nnue.txt
+make nnue-train     # SGD training + quantization -> nets/tomatene.tnn
+make nnue-verify    # load, verify header and check incremental accumulator
+```
+
+Commands: `nnue load|verify|on|off|gen|train|check|eval`. The USI frontend also
+accepts `nnue load|on|off|eval`. The network is optional: without `nnue load`
+the engine uses its handcrafted material/PSQT evaluation.
 
 ## Web evaluation monitor
 
@@ -76,6 +93,7 @@ commands are available:
 | `bestmove <depth>` | Iterative deepening from the current position |
 | `threads <n>` | Set search thread count for ATSI games (default 1) |
 | `searchmt <threads> <depth>` | Run Lazy SMP and report best move/score/nodes |
+| `nnue …` | Load/train/verify the optional neural evaluation (see below) |
 | `selftest` | Golden perft, apply/undo and Lazy SMP regression checks |
 | `bench` | Performance snapshot |
 | `pieces` / `values` | Piece table and derived material values |

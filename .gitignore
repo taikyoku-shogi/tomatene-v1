@@ -1,0 +1,7 @@
+# Generated NNUE training samples (regenerate with `make nnue-gen`).
+data/*.txt
+# CI scratch network.
+nets/ci.tnn
+# Compiler/archives leftovers.
+*.o
+*.a

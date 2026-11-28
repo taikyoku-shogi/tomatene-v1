@@ -26,3 +26,9 @@ jobs:
 
       - name: Benchmark smoke
         run: ./dist/tomatene --bench
+
+      - name: NNUE pipeline smoke
+        run: |
+          mkdir -p data nets
+          printf 'nnue gen data/nnue.txt 4 12 1\nnnue train data/nnue.txt nets/ci.tnn 2\nnnue verify nets/ci.tnn\nnnue load nets/ci.tnn\nnnue check\nquit\n' | ./dist/tomatene | tee nnue-ci.log
+          grep -q 'incremental check PASSED' nnue-ci.log

@@ -1,4 +1,4 @@
-.PHONY: all debug preprocess dist clean test bench ci strict serve
+.PHONY: all debug preprocess dist clean test bench ci strict serve nnue-gen nnue-train nnue-verify
 
 CXX = g++
 # Set STRICT=1 to treat warnings as errors (used by CI).
@@ -32,6 +32,18 @@ test: all
 # Deterministic performance snapshot: movegen, perft and search.
 bench: all
 	./$(TARGET_DIR)/$(TARGET) --bench
+
+# NNUE pipeline: self-play data -> small quantized net -> verify + integrity check.
+nnue-gen: all
+	mkdir -p data
+	printf 'nnue gen data/nnue.txt 40 30 1\nquit\n' | ./$(TARGET_DIR)/$(TARGET)
+
+nnue-train: all
+	mkdir -p nets
+	printf 'nnue train data/nnue.txt nets/tomatene.tnn 15\nquit\n' | ./$(TARGET_DIR)/$(TARGET)
+
+nnue-verify: all
+	printf 'nnue load nets/tomatene.tnn\nnnue verify nets/tomatene.tnn\nnnue check\nquit\n' | ./$(TARGET_DIR)/$(TARGET)
 
 # Serve the engine over websocketd for the web monitor (port 8080 by default).
 serve: all
