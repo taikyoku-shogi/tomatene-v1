@@ -2,6 +2,9 @@
 #include <sstream>
 #include <chrono>
 #include <cmath>
+#include <atomic>
+#include <thread>
+#include <optional>
 
 #include <frozen/unordered_map.h>
 #include <frozen/string.h>
@@ -329,9 +332,9 @@ inline constexpr PieceIdsWrapper pieceIds;
 
 TranspositionTable transpositionTable;
 
-std::array<std::array<uint32_t, MAX_DEPTH + 1>, 2> killerMoves{};
-// History heuristic: success count per (from square, to square) pair.
-inline std::array<std::array<int32_t, 1296>, 1296> historyTable{};
+// Per-thread heuristics: Lazy SMP workers must not race on these.
+thread_local std::array<std::array<uint32_t, MAX_DEPTH + 1>, 2> killerMoves{};
+thread_local std::array<std::array<int32_t, 1296>, 1296> historyTable{};
 inline constexpr int32_t HISTORY_MAX = 1 << 20;
 inline constexpr depth_t MAX_QUIET_DEPTH = 2;
 // Taikyoku Shogi has a huge capture branching factor; only the best few are
@@ -1125,7 +1128,9 @@ uint32_t parseMove(GameState &gameState, std::vector<std::string> arguments) {
 }
 
 uint64_t totalNodesSearched = 0;
-uint32_t nodesSearched = 0;
+thread_local uint32_t nodesSearched = 0;
+// Set while a Lazy SMP search is running so workers can stop cooperatively.
+std::atomic<bool> *searchStopFlag = nullptr;
 
 // A move is "tactical" if it captures something or promotes. Quiescence search
 // only considers these so the horizon effect is reduced without exploring the
@@ -1220,18 +1225,20 @@ eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 	if(gameState.isDraw()) {
 		return 0;
 	}
-	TranspositionTableEntry* ttEntry = transpositionTable.get(gameState.hash);
-	// this makes it look at more nodes somehow... and there are hash collisions still... so I don't really trust it
-	// also it doesn't account for repetition draws so ends up in infinite loops
-	
-	// if(ttEntry && ttEntry->depth >= depth) {
-	// 	if(ttEntry->nodeType == NodeType::EXACT || (ttEntry->nodeType == NodeType::LOWER_BOUND && ttEntry->eval >= beta) || (ttEntry->nodeType == NodeType::UPPER_BOUND && ttEntry->eval <= alpha)) {
-	// 		return ttEntry->eval;
-	// 	}
-	// }
+	auto ttEntry = transpositionTable.get(gameState.hash);
+	// Full-hash verification (not just the index bits) makes false collisions
+	// negligible. Draws are handled before this point, so a bound is safe here.
+	if(ttEntry && ttEntry->depth >= depth) {
+		eval_t ttEval = ttEntry->eval;
+		if(ttEntry->nodeType == NodeType::EXACT ||
+			(ttEntry->nodeType == NodeType::LOWER_BOUND && ttEval >= beta) ||
+			(ttEntry->nodeType == NodeType::UPPER_BOUND && ttEval <= alpha)) {
+			return ttEval;
+		}
+	}
 	std::vector<uint32_t> moves = gameState.getAllMovesForPlayer(gameState.currentPlayer);
 	// std::cout << "log Found " << moves.size() << " moves" << std::endl;
-	bool hasTtMove = ttEntry;
+	bool hasTtMove = ttEntry.has_value();
 	uint32_t ttMove = hasTtMove? ttEntry->bestMove : 0;
 	std::sort(moves.begin(), moves.end(), [&](uint32_t a, uint32_t b) {
 		return scoreMove(gameState, a, ttMove, depth, hasTtMove) > scoreMove(gameState, b, ttMove, depth, hasTtMove);
@@ -1244,6 +1251,7 @@ eval_t search(GameState &gameState, eval_t alpha, eval_t beta, depth_t depth) {
 	bool foundPvNode = 0;
 	bool regenerateMoves = depth > 1;
 	for(uint32_t move : moves) {
+		if(searchStopFlag && (nodesSearched & 1023) == 0 && searchStopFlag->load(std::memory_order_relaxed)) break;
 		gameState.makeMove(move, regenerateMoves, true);
 		eval_t score;
 		if(!foundPvNode) {
@@ -1304,7 +1312,7 @@ uint32_t perft(GameState &gameState, depth_t depth) {
 }
 // WARNING: This will corrupt the transposition table!! Testing purposes only!
 uint32_t perftTt(GameState &gameState, depth_t depth) {
-	TranspositionTableEntry *ttEntry = transpositionTable.get(gameState.hash);
+	auto ttEntry = transpositionTable.get(gameState.hash);
 	if(ttEntry && ttEntry->depth == 19) return ttEntry->bestMove;
 	
 	if(gameState.royalsLeft[gameState.currentPlayer] == 0) {
@@ -1363,13 +1371,102 @@ uint32_t findBestMove(GameState &gameState, depth_t maxDepth, float timeToMove =
 		}
 	}
 	
-	TranspositionTableEntry* ttEntry = transpositionTable.get(gameState.hash);
+	auto ttEntry = transpositionTable.get(gameState.hash);
 	if(!ttEntry) {
 		std::cout << "log Fatal error: No TT entry found for gameState hash " << gameState.hash << std::endl;
 		throw std::runtime_error("No TT entry found!!!!!!");
 	}
 	return ttEntry->bestMove;
 }
+struct SearchResult {
+	uint32_t bestMove = 0;
+	eval_t score = 0;
+	uint64_t nodes = 0;
+	depth_t depth = 0;
+};
+
+SearchResult searchWorker(const GameState &root, depth_t maxDepth, float timeToMove,
+                          unsigned threadId, std::atomic<bool> &stop,
+                          std::atomic<uint64_t> &totalNodes) {
+	using clock = std::chrono::steady_clock;
+	// Each worker owns its position copy; the transposition table is shared.
+	GameState gameState = root;
+	auto stopTime = clock::now() + std::chrono::duration<float>(timeToMove);
+	eval_t score = 0, previousEval = 0;
+	depth_t completedDepth = 0;
+	for(depth_t depth = 1; depth <= maxDepth && !stop.load(std::memory_order_relaxed); depth++) {
+		uint32_t nodesBefore = nodesSearched;
+		// Slightly different aspiration windows diversify workers without
+		// changing the tree they search — the classic Lazy SMP trick.
+		eval_t window = 500 + static_cast<eval_t>(threadId) * 100;
+		eval_t lower = -MAX_EVAL, upper = MAX_EVAL;
+		if(depth > 1 && std::abs(previousEval) < MAX_EVAL / 2) {
+			lower = previousEval - window;
+			upper = previousEval + window;
+		}
+		score = search(gameState, lower, upper, depth);
+		if(score <= lower || score >= upper) score = search(gameState, -MAX_EVAL, MAX_EVAL, depth);
+		previousEval = score;
+		completedDepth = depth;
+		totalNodes.fetch_add(nodesSearched - nodesBefore, std::memory_order_relaxed);
+		nodesSearched = nodesBefore;
+		if(clock::now() >= stopTime) {
+			stop.store(true, std::memory_order_relaxed);
+			break;
+		}
+	}
+	auto ttEntry = transpositionTable.get(root.hash);
+	return { ttEntry? ttEntry->bestMove : 0, score, 0, completedDepth };
+}
+
+SearchResult findBestMoveThreads(GameState &gameState, depth_t maxDepth, float timeToMove, unsigned threads) {
+	if(threads <= 1) {
+		std::atomic<bool> stop{false};
+		std::atomic<uint64_t> totalNodes{0};
+		SearchResult result = searchWorker(gameState, maxDepth, timeToMove, 0, stop, totalNodes);
+		result.nodes = totalNodes.load(std::memory_order_relaxed);
+		return result;
+	}
+	std::atomic<bool> stop{false};
+	std::atomic<uint64_t> totalNodes{0};
+	std::vector<SearchResult> results(threads);
+	std::vector<std::thread> workers;
+	workers.reserve(threads);
+	std::atomic<bool> *previousFlag = searchStopFlag;
+	searchStopFlag = &stop;
+	for(unsigned t = 0; t < threads; t++) {
+		workers.emplace_back([&, t]() {
+			results[t] = searchWorker(gameState, maxDepth, timeToMove, t, stop, totalNodes);
+		});
+	}
+	for(std::thread &worker : workers) worker.join();
+	searchStopFlag = previousFlag;
+
+	uint64_t nodes = totalNodes.load(std::memory_order_relaxed);
+	totalNodesSearched += nodes;
+	const SearchResult *best = &results[0];
+	for(const SearchResult &result : results) {
+		if(result.bestMove == 0) continue;
+		if(best->bestMove == 0 || result.depth > best->depth ||
+			(result.depth == best->depth && result.score > best->score)) best = &result;
+	}
+	return { best->bestMove, best->score, nodes, best->depth };
+}
+
+bool runThreadTest() {
+	GameState gameState = initialGameState;
+	SearchResult result = findBestMoveThreads(gameState, 2, std::numeric_limits<float>::infinity(), 2);
+	bool ok = result.bestMove != 0 && result.depth >= 2 && result.nodes > 0;
+	if(ok) {
+		std::cout << std::format("PASS Lazy SMP (2 threads, {} nodes)\n", result.nodes);
+	} else {
+		std::cout << "FAIL Lazy SMP\n";
+	}
+	return ok;
+}
+
+unsigned searchThreadCount = 1;
+
 void outputTtSize() {
 	std::cout << "Transposition table size: " << transpositionTable.size << " / " << TRANSPOSITION_TABLE_SIZE << std::endl;
 }
@@ -1377,7 +1474,7 @@ void makeBestMove(GameState &gameState) {
 	const float timeToMove = timeIncrement + startingTime / ESTIMATED_GAME_LENGTH;
 	// std::cout << "log Time to move: " << std::to_string(timeToMove) << " seconds" << std::endl;
 	
-	uint32_t bestMove = findBestMove(gameState, MAX_DEPTH, timeToMove);
+	uint32_t bestMove = findBestMoveThreads(gameState, MAX_DEPTH, timeToMove, searchThreadCount).bestMove;
 	std::cout << "move " << stringifyMove(bestMove) << std::endl;
 	gameState.makeMove(bestMove);
 	std::cout << "eval " << gameState.absEval << std::endl;
@@ -1480,7 +1577,7 @@ int main(int argc, char **argv) {
 	if(argc > 1) {
 		std::string_view flag = argv[1];
 		if(flag == "--selftest") {
-			return runSelfTest() ? 0 : 1;
+			return (runSelfTest() && runThreadTest()) ? 0 : 1;
 		}
 		if(flag == "--bench") {
 			runBench();
@@ -1574,7 +1671,7 @@ int main(int argc, char **argv) {
 				});
 				std::cout << std::format("Depth {}: Found {} nodes in {} ({})", depth, timing.nodesSearched, timing.duration, timing.nodesPerSecond) << std::endl;
 			} else if(command == "selftest") {
-				runSelfTest();
+				if(runSelfTest()) runThreadTest();
 			} else if(command == "bench") {
 				runBench();
 			} else if(command == "search") {
@@ -1597,6 +1694,17 @@ int main(int argc, char **argv) {
 				gameState.makeMove(bestMove, true, true);
 				std::cout << std::format("Depth {}: Best move = {}; Current eval = {}; found {} nodes in {} ({})", depth, stringifyMove(bestMove), gameState.absEval, nodesSearched, timing.duration, timing.nodesPerSecond) << std::endl;
 				gameState.unmakeMove();
+			} else if(command == "threads") {
+				searchThreadCount = std::max(1u, static_cast<unsigned>(std::stoi(getItem(arguments, 1))));
+				std::cout << "log Search threads = " << searchThreadCount << std::endl;
+			} else if(command == "searchmt") {
+				unsigned threadCount = std::max(1u, static_cast<unsigned>(std::stoi(getItem(arguments, 1))));
+				depth_t depth = std::stoi(getItem(arguments, 2));
+				using clock = std::chrono::steady_clock;
+				auto start = clock::now();
+				SearchResult result = findBestMoveThreads(gameState, depth, std::numeric_limits<float>::infinity(), threadCount);
+				auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start);
+				std::cout << std::format("Threads {}: depth {} — best move {}; score {}; {} nodes in {}", threadCount, result.depth, stringifyMove(result.bestMove), result.score, result.nodes, elapsed) << std::endl;
 			} else if(command == "ttsize") {
 				outputTtSize();
 			} else if(command == "pieces") {

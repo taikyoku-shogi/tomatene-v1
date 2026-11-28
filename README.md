@@ -15,10 +15,11 @@ Features:
 - Principal variation search
 - Quiescence search (captures and promotions, bounded width/depth)
 - Move ordering:
-  - Transposition table
+  - Transposition table (depth-preferred replacement, generation aging, shard locks)
   - Most Valuable Victim / Least Valuable Attacker for captures
   - Killer heuristic
   - History heuristic
+- Lazy SMP: optional multi-threaded search with a shared transposition table
 - Incremental move generation with attack maps
 - Repetition draw detection
 - Material evaluation
@@ -49,7 +50,9 @@ commands are available:
 | `perfttt <depth>` | Same, using the transposition table (corrupts it — testing only) |
 | `search <depth>` | Static search with node count and NPS |
 | `bestmove <depth>` | Iterative deepening from the current position |
-| `selftest` | Golden perft and apply/undo regression checks |
+| `threads <n>` | Set search thread count for ATSI games (default 1) |
+| `searchmt <threads> <depth>` | Run Lazy SMP and report best move/score/nodes |
+| `selftest` | Golden perft, apply/undo and Lazy SMP regression checks |
 | `bench` | Performance snapshot |
 | `pieces` / `values` | Piece table and derived material values |
 
