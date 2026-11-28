@@ -21,5 +21,8 @@ jobs:
       - name: Regression tests
         run: ./dist/tomatene --selftest
 
+      - name: USI protocol smoke
+        run: printf 'usi\nisready\nposition startpos\ngo depth 1\nquit\n' | ./dist/tomatene | grep -q '^bestmove '
+
       - name: Benchmark smoke
         run: ./dist/tomatene --bench

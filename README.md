@@ -27,6 +27,30 @@ Features:
   - Pieces further forward and in the center are valued more
   - Bonus for being close to the (starting positions of the) royal families
 
+## Protocols
+
+Protocol frontends are thin adapters over the same position and search core:
+
+- **ATSI v0** (original): `atsiinit v0`, `identify`, `time`, `player`,
+  `startgame`, `opmove`, `win`/`loss`/`draw`, `tsfen`, `quit`.
+- **USI-style**: `usi`, `isready`, `setoption name Threads value N`,
+  `ucinewgame`, `position startpos|tsfen … moves …`, `go depth N|movetime MS|infinite`,
+  `stop`, `quit`, `d`. It answers with `usiok`, `readyok`, `info …` and
+  `bestmove …`. Moves use compact Taikyoku positions (`19aa19x`).
+
+Both protocols share the same search, so improvements benefit either frontend.
+
+## Web evaluation monitor
+
+`web/index.html` is a dependency-free page showing a Chess.com-style vertical
+evaluation bar, an evaluation telemetry chart and the raw engine output. Feed it
+from [websocketd](https://github.com/joewalnes/websocketd):
+
+```sh
+make serve            # websocketd on port 8080 (requires websocketd installed)
+# open web/index.html?ws=ws://localhost:8080/
+```
+
 ## Building and testing
 
 ```sh

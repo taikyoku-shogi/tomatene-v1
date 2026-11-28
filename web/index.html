@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Tomatene — evaluation monitor</title>
+	<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+	<div class="shell">
+		<header>
+			<h1>Tomatene <span>evaluation monitor</span></h1>
+			<div class="controls">
+				<input id="url" type="text" value="ws://localhost:8080/" aria-label="WebSocket URL">
+				<button id="connect">Connect</button>
+				<button id="clear">Clear</button>
+				<span id="status" class="status">disconnected</span>
+			</div>
+		</header>
+
+		<main>
+			<section class="eval-panel" aria-label="Evaluation">
+				<div class="eval-bar">
+					<div id="evalFill" class="eval-fill"></div>
+					<div id="evalMarker" class="eval-marker"></div>
+				</div>
+				<div class="eval-readout">
+					<strong id="evalValue">0</strong>
+					<span>cp</span>
+				</div>
+			</section>
+
+			<section class="telemetry">
+				<div class="section-title">
+					<h2>Evaluation telemetry</h2>
+					<span id="sampleCount">0 samples</span>
+				</div>
+				<canvas id="chart" width="900" height="220"></canvas>
+			</section>
+
+			<section class="log">
+				<div class="section-title">
+					<h2>Engine output</h2>
+					<span id="moveCount">0 moves</span>
+				</div>
+				<pre id="logLines"></pre>
+			</section>
+		</main>
+	</div>
+	<script src="app.js"></script>
+</body>
+</html>

@@ -342,6 +342,10 @@ inline constexpr depth_t MAX_QUIET_DEPTH = 2;
 inline constexpr size_t MAX_QUIET_MOVES = 8;
 
 bool atsiInitialised = false;
+// Protocol frontends are thin adapters over the same GameState and search.
+enum class Protocol { AtsiV0, Usi };
+Protocol activeProtocol = Protocol::AtsiV0;
+bool protocolQuit = false;
 uint8_t player = 0;
 float startingTime = 0;
 float timeIncrement = 0;
@@ -373,6 +377,15 @@ inline constexpr bool doesMoveHaveMiddleStep(uint32_t move) {
 inline constexpr Vec2 getMoveMiddleStep(uint32_t move) {
 	return { static_cast<int8_t>(((move >> 27) & 0b11) - 1), static_cast<int8_t>(((move >> 25) & 0b11) - 1) };
 }
+// Compact notation for USI-style frontends: positions are concatenated
+// instead of separated by spaces ("19aa19x" instead of "19aa 19x").
+std::string stringifyMoveUsi(uint32_t move) {
+	Vec2 src = getMoveSrcPos(move);
+	std::string result = stringifyBoardPos(src) + stringifyBoardPos(getMoveDestPos(move));
+	if(doesMoveHaveMiddleStep(move)) result += stringifyBoardPos(src + getMoveMiddleStep(move));
+	return result;
+}
+
 std::string stringifyMove(uint32_t move) {
 	Vec2 srcPos = getMoveSrcPos(move);
 	Vec2 destPos = getMoveDestPos(move);
@@ -1127,6 +1140,126 @@ uint32_t parseMove(GameState &gameState, std::vector<std::string> arguments) {
 	return createMove(srcPos, destPos, isRangeCapturingMove, didMiddleStep, middleStepPos);
 }
 
+// Split a compact USI move ("19aa19x" or "19aa19x19bb") into board positions.
+std::vector<std::string> splitUsiMove(std::string_view token) {
+	std::vector<std::string> parts;
+	size_t i = 0;
+	while(i < token.size()) {
+		size_t start = i;
+		while(i < token.size() && isNumber(token[i])) i++;
+		while(i < token.size() && isLetter(token[i])) i++;
+		if(i == start) break;
+		parts.emplace_back(token.substr(start, i - start));
+	}
+	return parts;
+}
+
+struct SearchResult {
+	uint32_t bestMove = 0;
+	eval_t score = 0;
+	uint64_t nodes = 0;
+	depth_t depth = 0;
+};
+SearchResult findBestMoveThreads(GameState &gameState, depth_t maxDepth, float timeToMove, unsigned threads);
+extern unsigned searchThreadCount;
+extern std::atomic<bool> *searchStopFlag;
+
+bool handleUsiCommand(const std::string &line, GameState &gameState) {
+	std::vector<std::string> args = splitString(line, ' ');
+	std::string command = getItem(args, 0);
+
+	if(command == "usi") {
+		activeProtocol = Protocol::Usi;
+		protocolQuit = false;
+		std::cout << "id name " << ENGINE_NAME << " " << ENGINE_VERSION << "\n";
+		std::cout << "id author " << ENGINE_AUTHOR << "\n";
+		std::cout << "option name Threads type spin default 1 min 1 max 64\n";
+		std::cout << "option name Hash type spin default 4096 min 1 max 65536\n";
+		std::cout << "usiok\n";
+		return true;
+	}
+	if(command == "isready") {
+		std::cout << "readyok\n";
+		return true;
+	}
+	if(command == "setoption") {
+		std::string name, value;
+		for(size_t i = 1; i < args.size(); i++) {
+			if(args[i] == "name") {
+				for(size_t j = i + 1; j < args.size() && args[j] != "value"; j++) name += (name.empty()? "" : " ") + args[j];
+			} else if(args[i] == "value") {
+				for(size_t j = i + 1; j < args.size(); j++) value += (value.empty()? "" : " ") + args[j];
+			}
+		}
+		if(name == "Threads") {
+			searchThreadCount = std::max(1u, static_cast<unsigned>(std::stoi(value)));
+		}
+		return true;
+	}
+	if(command == "ucinewgame") {
+		gameState = initialGameState;
+		transpositionTable.clear();
+		return true;
+	}
+	if(command == "position") {
+		std::string mode = getItem(args, 1);
+		size_t moveIndex = args.size();
+		if(mode == "startpos") {
+			gameState = initialGameState;
+			moveIndex = 2;
+		} else if(mode == "tsfen") {
+			std::string tsfen;
+			for(size_t j = 2; j < args.size() && args[j] != "moves"; j++) tsfen += (j > 2? " " : "") + args[j];
+			gameState = GameState::fromTsfen(tsfen);
+			for(size_t j = 2; j < args.size(); j++) {
+				if(args[j] == "moves") { moveIndex = j + 1; break; }
+			}
+		} else {
+			return true;
+		}
+		if(moveIndex < args.size() && args[moveIndex] == "moves") {
+			for(size_t j = moveIndex + 1; j < args.size(); j++) {
+				std::vector<std::string> parts = splitUsiMove(args[j]);
+				if(parts.size() < 2) continue;
+				std::vector<std::string> moveArgs{ "move", parts[0], parts[1], "0", "0" };
+				if(parts.size() > 2) moveArgs.push_back(parts[2]);
+				gameState.makeMove(parseMove(gameState, moveArgs));
+			}
+		}
+		return true;
+	}
+	if(command == "go") {
+		depth_t depth = MAX_DEPTH;
+		float timeToMove = std::numeric_limits<float>::infinity();
+		for(size_t i = 1; i < args.size(); i++) {
+			if(args[i] == "depth" && i + 1 < args.size()) {
+				depth = std::min(MAX_DEPTH, static_cast<depth_t>(std::stoi(args[++i])));
+			} else if(args[i] == "movetime" && i + 1 < args.size()) {
+				timeToMove = std::stof(args[++i]) / 1000.0f;
+			} else if(args[i] == "infinite") {
+				depth = MAX_DEPTH;
+			}
+		}
+		SearchResult result = findBestMoveThreads(gameState, depth, timeToMove, searchThreadCount);
+		std::cout << std::format("info depth {} score cp {} nodes {}", result.depth, result.score, result.nodes) << "\n";
+		std::cout << "bestmove " << stringifyMoveUsi(result.bestMove) << "\n";
+		return true;
+	}
+	if(command == "stop") {
+		if(searchStopFlag) searchStopFlag->store(true, std::memory_order_relaxed);
+		return true;
+	}
+	if(command == "quit") {
+		protocolQuit = true;
+		return true;
+	}
+	if(command == "d") {
+		gameState.logTsfen();
+		return true;
+	}
+	return false;
+}
+
 uint64_t totalNodesSearched = 0;
 thread_local uint32_t nodesSearched = 0;
 // Set while a Lazy SMP search is running so workers can stop cooperatively.
@@ -1378,13 +1511,6 @@ uint32_t findBestMove(GameState &gameState, depth_t maxDepth, float timeToMove =
 	}
 	return ttEntry->bestMove;
 }
-struct SearchResult {
-	uint32_t bestMove = 0;
-	eval_t score = 0;
-	uint64_t nodes = 0;
-	depth_t depth = 0;
-};
-
 SearchResult searchWorker(const GameState &root, depth_t maxDepth, float timeToMove,
                           unsigned threadId, std::atomic<bool> &stop,
                           std::atomic<uint64_t> &totalNodes) {
@@ -1591,6 +1717,12 @@ int main(int argc, char **argv) {
 		std::vector<std::string> arguments = splitString(line, ' ');
 		if(!arguments.size()) continue;
 		std::string command = getItem(arguments, 0);
+		if(activeProtocol == Protocol::Usi || command == "usi") {
+			if(handleUsiCommand(line, gameState)) {
+				if(protocolQuit) break;
+				continue;
+			}
+		}
 		// std::cout << atsiInitialised << std::endl;
 		if(atsiInitialised) {
 			if(command == "opmove") {

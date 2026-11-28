@@ -1,4 +1,4 @@
-.PHONY: all debug preprocess dist clean test bench ci strict
+.PHONY: all debug preprocess dist clean test bench ci strict serve
 
 CXX = g++
 # Set STRICT=1 to treat warnings as errors (used by CI).
@@ -32,6 +32,10 @@ test: all
 # Deterministic performance snapshot: movegen, perft and search.
 bench: all
 	./$(TARGET_DIR)/$(TARGET) --bench
+
+# Serve the engine over websocketd for the web monitor (port 8080 by default).
+serve: all
+	bash scripts/serve.sh
 
 # What CI runs: strict compile, regression suite, benchmark smoke.
 ci: strict test bench
